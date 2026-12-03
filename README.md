@@ -148,8 +148,9 @@ python android_temp_cleaner.py
 
 - **Language**: Python 3.x
 - **GUI Framework**: Tkinter (standard Python library)
-- **ADB Command**: `adb -s <device_id> shell rm -rf /data/local/tmp/*`
-- **Threading**: Operations run in separate threads to prevent UI freezing
+- **ADB Command**: `adb -s <device_id> shell rm -rf /data/local/tmp/*` (called without a local shell, so the glob is expanded on the phone)
+- **Threading**: every adb call runs on a worker thread; results go back to the Tk thread with `root.after`, so the window never freezes
+- **Tests**: `python -m unittest` (device parsing and the adb wrapper; no phone needed)
 - **Translation System**: Dictionary-based i18n (internationalization) support
 
 ## Version Information
