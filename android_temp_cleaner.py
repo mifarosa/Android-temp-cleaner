@@ -4,12 +4,21 @@ Android Temp File Cleaner
 A GUI application to clean temporary files from Android devices via ADB
 """
 
-import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
 import subprocess
+import sys
 import threading
-import os
 from datetime import datetime
+
+try:
+    import tkinter as tk
+    from tkinter import ttk, scrolledtext, messagebox
+except ImportError:  # Allows importing the pure helpers (and running tests) without Tk.
+    tk = ttk = scrolledtext = messagebox = None
+
+TEMP_DIR = "/data/local/tmp"
+ADB_TIMEOUT_SECONDS = 30
+# Hide the console window that would otherwise flash for every adb call on Windows.
+_CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
 # Language translations
@@ -60,6 +69,7 @@ LANGUAGES = {
         "process_error": "İşlem hatası",
         "unexpected_error": "Beklenmeyen hata",
         "cleaning_complete": "Temizlik tamamlandı",
+        "unauthorized_devices": "Yetki bekleyen cihaz var. Telefondaki \"USB hata ayıklamaya izin ver\" sorusunu onaylayın",
     },
     "EN": {
         "title": "Android Temp File Cleaner",
@@ -107,8 +117,60 @@ LANGUAGES = {
         "process_error": "Process error",
         "unexpected_error": "Unexpected error",
         "cleaning_complete": "Cleanup completed",
+        "unauthorized_devices": "A device is waiting for approval. Accept the \"Allow USB debugging\" prompt on the phone",
     }
 }
+
+
+def run_adb(args, timeout=ADB_TIMEOUT_SECONDS):
+    """Run `adb <args>` without a shell and return (returncode, stdout, stderr).
+
+    Passing a list (instead of a shell string) means a device serial can never be
+    interpreted by the local shell.
+    """
+    try:
+        result = subprocess.run(
+            ["adb", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            creationflags=_CREATION_FLAGS,
+        )
+        return result.returncode, result.stdout, result.stderr
+    except FileNotFoundError:
+        return -1, "", "adb not found"
+    except subprocess.TimeoutExpired:
+        return -1, "", "Command timed out"
+    except OSError as e:
+        return -1, "", str(e)
+
+
+def parse_devices(output):
+    """Parse `adb devices -l` output.
+
+    Returns (ready, unauthorized): `ready` is a list of (serial, label) tuples for
+    devices in the "device" state, `unauthorized` lists serials still waiting for
+    the USB debugging prompt to be accepted.
+    """
+    ready, unauthorized = [], []
+    for line in output.strip().splitlines():
+        parts = line.split()
+        if len(parts) < 2 or line.startswith(("List of devices", "*")):
+            continue
+        serial, state = parts[0], parts[1]
+        if state == "device":
+            model = next((p.split(":", 1)[1] for p in parts[2:] if p.startswith("model:")), "Unknown")
+            ready.append((serial, f"{serial} ({model})"))
+        elif state == "unauthorized":
+            unauthorized.append(serial)
+    return ready, unauthorized
+
+
+def parse_du_size(output):
+    """Return the size column of `du -sh` output, or "Unknown"."""
+    fields = output.strip().split()
+    return fields[0] if fields else "Unknown"
 
 
 class AndroidTempCleaner:
@@ -131,6 +193,9 @@ class AndroidTempCleaner:
         # Center the window
         lang_window.transient(self.root)
         lang_window.grab_set()
+        # Closing the picker with the window's X keeps the default language
+        # instead of leaving an empty main window behind.
+        lang_window.protocol("WM_DELETE_WINDOW", lambda: select("TR"))
         
         # Label
         label = tk.Label(
@@ -145,13 +210,8 @@ class AndroidTempCleaner:
         button_frame = tk.Frame(lang_window)
         button_frame.pack(pady=20)
         
-        def select_tr():
-            self.language.set("TR")
-            lang_window.destroy()
-            self.continue_init()
-            
-        def select_en():
-            self.language.set("EN")
+        def select(code):
+            self.language.set(code)
             lang_window.destroy()
             self.continue_init()
         
@@ -161,7 +221,7 @@ class AndroidTempCleaner:
             font=("Segoe UI", 11, "bold"),
             width=15,
             height=2,
-            command=select_tr,
+            command=lambda: select("TR"),
             bg="#FF6B35",
             fg="white",
             relief=tk.FLAT,
@@ -175,7 +235,7 @@ class AndroidTempCleaner:
             font=("Segoe UI", 11, "bold"),
             width=15,
             height=2,
-            command=select_en,
+            command=lambda: select("EN"),
             bg="#FF6B35",
             fg="white",
             relief=tk.FLAT,
@@ -204,7 +264,6 @@ class AndroidTempCleaner:
         # Variables
         self.devices = []
         self.selected_device = tk.StringVar()
-        self.is_cleaning = False
         
         self.setup_ui()
         self.check_adb_available()
@@ -341,206 +400,159 @@ class AndroidTempCleaner:
         self.status_bar.pack(fill=tk.X, side=tk.BOTTOM)
         
     def log(self, message, level="INFO"):
-        """Add message to log with timestamp"""
+        """Add message to log with timestamp (call from the Tk thread only)."""
         timestamp = datetime.now().strftime("%H:%M:%S")
-        log_message = f"[{timestamp}] [{level}] {message}\n"
-        
-        self.log_text.insert(tk.END, log_message)
+        self.log_text.insert(tk.END, f"[{timestamp}] [{level}] {message}\n")
         self.log_text.see(tk.END)
-        self.log_text.update()
-        
+
     def update_status(self, message):
-        """Update status bar"""
+        """Update status bar (call from the Tk thread only)."""
         self.status_bar.config(text=message)
-        self.status_bar.update()
-        
-    def run_adb_command(self, command):
-        """Execute ADB command and return output"""
+
+    def set_busy(self, busy):
+        """Disable every button while an adb command is running."""
+        state = tk.DISABLED if busy else tk.NORMAL
+        self.refresh_btn.config(state=state)
+        has_device = bool(self.devices)
+        device_state = tk.NORMAL if (has_device and not busy) else tk.DISABLED
+        self.clean_btn.config(state=device_state)
+        self.check_btn.config(state=device_state)
+
+    def run_in_background(self, args, on_done):
+        """Run adb off the Tk thread, then call on_done(returncode, stdout, stderr) on it.
+
+        Tkinter widgets are not thread-safe, so the worker never touches them:
+        the result is handed back through `root.after`.
+        """
+        self.set_busy(True)
+
+        def worker():
+            result = run_adb(args)
+            self.root.after(0, lambda: self._finish(on_done, result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish(self, on_done, result):
         try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-            return result.returncode, result.stdout, result.stderr
-        except subprocess.TimeoutExpired:
-            return -1, "", "Command timed out"
-        except Exception as e:
-            return -1, "", str(e)
-            
+            on_done(*result)
+        finally:
+            self.set_busy(False)
+
     def check_adb_available(self):
         """Check if ADB is installed and accessible"""
         self.log(self.t("checking_adb"))
-        returncode, stdout, stderr = self.run_adb_command("adb version")
-        
+        self.run_in_background(["version"], self._on_adb_version)
+
+    def _on_adb_version(self, returncode, stdout, stderr):
         if returncode == 0:
-            version = stdout.split('\n')[0] if stdout else "Unknown version"
+            version = stdout.splitlines()[0] if stdout else "Unknown version"
             self.log(f"{self.t('adb_found')}: {version}", "SUCCESS")
-            self.refresh_devices()
+            self.root.after(0, self.refresh_devices)
         else:
             self.log(self.t("adb_not_found"), "ERROR")
-            messagebox.showerror(
-                self.t("adb_error_title"),
-                self.t("adb_error_msg")
-            )
-            
+            messagebox.showerror(self.t("adb_error_title"), self.t("adb_error_msg"))
+
     def refresh_devices(self):
         """Refresh list of connected devices"""
         self.log(self.t("scanning_devices"))
         self.update_status(self.t("scanning"))
-        
-        returncode, stdout, stderr = self.run_adb_command("adb devices -l")
-        
+        self.run_in_background(["devices", "-l"], self._on_devices)
+
+    def _on_devices(self, returncode, stdout, stderr):
         if returncode != 0:
             self.log(f"{self.t('device_list_error')}: {stderr}", "ERROR")
-            self.update_status(f"Hata: {self.t('device_error')}")
+            self.update_status(self.t("device_error"))
             return
-            
-        # Parse device list
-        self.devices = []
-        lines = stdout.strip().split('\n')[1:]  # Skip header line
-        
-        for line in lines:
-            if line.strip() and 'device' in line:
-                parts = line.split()
-                if len(parts) >= 2 and parts[1] == 'device':
-                    device_id = parts[0]
-                    # Try to get device model
-                    model = "Unknown"
-                    for part in parts[2:]:
-                        if 'model:' in part:
-                            model = part.split(':')[1]
-                            break
-                    
-                    device_info = f"{device_id} ({model})"
-                    self.devices.append((device_id, device_info))
-        
-        # Update combo box
+
+        self.devices, unauthorized = parse_devices(stdout)
+        for serial in unauthorized:
+            self.log(f"{self.t('unauthorized_devices')}: {serial}", "WARNING")
+
         if self.devices:
-            device_names = [info for _, info in self.devices]
-            self.device_combo['values'] = device_names
+            self.device_combo['values'] = [label for _, label in self.devices]
             self.device_combo.current(0)
-            
             self.log(f"{len(self.devices)} {self.t('devices_found')}", "SUCCESS")
             self.update_status(f"{len(self.devices)} {self.t('devices_ready')}")
-            
-            self.clean_btn.config(state=tk.NORMAL)
-            self.check_btn.config(state=tk.NORMAL)
         else:
             self.device_combo['values'] = []
             self.selected_device.set('')
             self.log(self.t("no_devices"), "WARNING")
             self.update_status(self.t("no_device_found"))
-            
-            self.clean_btn.config(state=tk.DISABLED)
-            self.check_btn.config(state=tk.DISABLED)
-            
+
     def get_selected_device_id(self):
         """Get the device ID of selected device"""
-        if not self.devices:
-            return None
-            
         selected_index = self.device_combo.current()
-        if selected_index >= 0:
+        if 0 <= selected_index < len(self.devices):
             return self.devices[selected_index][0]
         return None
-        
+
     def check_temp_size(self):
         """Check size of temp directory"""
         device_id = self.get_selected_device_id()
         if not device_id:
             messagebox.showwarning(self.t("select_device"), self.t("select_device_msg"))
             return
-            
+
         self.log(f"{self.t('checking_size')}: {device_id}")
         self.update_status(self.t("calculating"))
-        
-        # Run du command to check size
-        command = f'adb -s {device_id} shell "du -sh /data/local/tmp 2>/dev/null || echo \'0K\'"'
-        returncode, stdout, stderr = self.run_adb_command(command)
-        
+        # The whole remote command is one argument: adb hands it to the device shell.
+        self.run_in_background(
+            ["-s", device_id, "shell", f"du -sh {TEMP_DIR} 2>/dev/null || echo 0K"],
+            self._on_size,
+        )
+
+    def _on_size(self, returncode, stdout, stderr):
         if returncode == 0:
-            size = stdout.strip().split()[0] if stdout.strip() else "Unknown"
+            size = parse_du_size(stdout)
             self.log(f"{self.t('size_msg')}: {size}", "INFO")
             messagebox.showinfo(
                 self.t("size_title"),
-                f"{self.t('size_msg')}: {size}\n\n{self.t('location')}: /data/local/tmp"
+                f"{self.t('size_msg')}: {size}\n\n{self.t('location')}: {TEMP_DIR}"
             )
-            self.update_status(f"Temp {self.t('size_msg').lower()}: {size}")
+            self.update_status(f"{self.t('size_msg')}: {size}")
         else:
             self.log(f"{self.t('size_error')}: {stderr}", "ERROR")
             messagebox.showerror(self.t("size_error"), self.t("size_error_msg"))
             self.update_status(self.t("error_occurred"))
-            
+
     def clean_temp_files(self):
         """Clean temp files from selected device"""
         device_id = self.get_selected_device_id()
         if not device_id:
             messagebox.showwarning(self.t("select_device"), self.t("select_device_msg"))
             return
-            
-        # Confirm action
+
         response = messagebox.askyesno(
             self.t("confirm_clean"),
             f"{self.t('confirm_clean_msg')}\n\n"
             f"{self.t('confirm_device')}: {self.selected_device.get()}\n"
-            f"{self.t('confirm_location')}: /data/local/tmp/*\n\n"
+            f"{self.t('confirm_location')}: {TEMP_DIR}/*\n\n"
             f"{self.t('confirm_warning')}"
         )
-        
         if not response:
             return
-            
-        # Run cleaning in separate thread
-        thread = threading.Thread(target=self._clean_thread, args=(device_id,))
-        thread.daemon = True
-        thread.start()
-        
-    def _clean_thread(self, device_id):
-        """Thread function for cleaning operation"""
-        self.is_cleaning = True
-        self.clean_btn.config(state=tk.DISABLED)
-        self.check_btn.config(state=tk.DISABLED)
-        self.refresh_btn.config(state=tk.DISABLED)
-        
-        try:
-            self.log(f"{self.t('cleaning_started')}: {device_id}", "INFO")
-            self.update_status(self.t("cleaning"))
-            
-            # Execute cleaning command
-            command = f'adb -s {device_id} shell rm -rf /data/local/tmp/*'
-            returncode, stdout, stderr = self.run_adb_command(command)
-            
-            if returncode == 0:
-                self.log(self.t("cleaning_success"), "SUCCESS")
-                messagebox.showinfo(
-                    self.t("success_title"),
-                    f"{self.t('success_msg')}: /data/local/tmp/*"
-                )
-                self.update_status(self.t("cleaning_complete"))
-            else:
-                error_msg = stderr if stderr else self.t("unexpected_error")
-                self.log(f"{self.t('cleaning_error')}: {error_msg}", "ERROR")
-                messagebox.showerror(self.t("size_error"), f"{self.t('cleaning_failed')}:\n{error_msg}")
-                self.update_status(self.t("error_occurred"))
-                
-        except Exception as e:
-            self.log(f"{self.t('process_error')}: {str(e)}", "ERROR")
-            messagebox.showerror(self.t("size_error"), f"{self.t('unexpected_error')}:\n{str(e)}")
+
+        self.log(f"{self.t('cleaning_started')}: {device_id}", "INFO")
+        self.update_status(self.t("cleaning"))
+        # The glob is expanded by the device shell, never by the local one.
+        self.run_in_background(["-s", device_id, "shell", f"rm -rf {TEMP_DIR}/*"], self._on_cleaned)
+
+    def _on_cleaned(self, returncode, stdout, stderr):
+        if returncode == 0:
+            self.log(self.t("cleaning_success"), "SUCCESS")
+            messagebox.showinfo(self.t("success_title"), f"{self.t('success_msg')}: {TEMP_DIR}/*")
+            self.update_status(self.t("cleaning_complete"))
+        else:
+            error_msg = stderr or stdout or self.t("unexpected_error")
+            self.log(f"{self.t('cleaning_error')}: {error_msg}", "ERROR")
+            messagebox.showerror(self.t("size_error"), f"{self.t('cleaning_failed')}:\n{error_msg}")
             self.update_status(self.t("error_occurred"))
-        finally:
-            self.is_cleaning = False
-            self.clean_btn.config(state=tk.NORMAL)
-            self.check_btn.config(state=tk.NORMAL)
-            self.refresh_btn.config(state=tk.NORMAL)
 
 
 def main():
     """Main entry point"""
     root = tk.Tk()
-    app = AndroidTempCleaner(root)
+    AndroidTempCleaner(root)
     root.mainloop()
 
 
